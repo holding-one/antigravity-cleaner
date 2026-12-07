@@ -10,34 +10,54 @@ import argparse
 import glob
 import os
 import platform
+import re
 import shutil
 import sqlite3
 from datetime import datetime, timedelta
 
 
 def get_storage_paths():
-    """Detect Antigravity data and IDE state paths across Windows, macOS, and Linux."""
+    """Detect Antigravity data and IDE/VS Code state paths across Windows, macOS, and Linux."""
     home = os.path.expanduser("~")
     system = platform.system()
 
     if system == "Windows":
-        appdata = os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming"))
-        ide_user_dir = os.path.join(appdata, "Antigravity IDE", "User")
+        base_cfg = os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming"))
     elif system == "Darwin":
-        ide_user_dir = os.path.join(
-            home, "Library", "Application Support", "Antigravity IDE", "User"
-        )
+        base_cfg = os.path.join(home, "Library", "Application Support")
     else:
-        ide_user_dir = os.path.join(home, ".config", "Antigravity IDE", "User")
+        base_cfg = os.path.join(home, ".config")
+
+    # Cover Antigravity IDE, Antigravity Desktop, and VS Code extension host
+    vscdb_candidates = []
+    for app_name in ["Antigravity IDE", "Antigravity", "Code"]:
+        user_dir = os.path.join(base_cfg, app_name, "User")
+        main_vdb = os.path.join(user_dir, "globalStorage", "state.vscdb")
+        if os.path.exists(main_vdb):
+            vscdb_candidates.append(main_vdb)
+        vscdb_candidates.extend(
+            glob.glob(os.path.join(user_dir, "profiles", "*", "globalStorage", "state.vscdb"))
+        )
 
     return {
         "ag": os.path.join(home, ".gemini", "antigravity"),
         "ag_ide": os.path.join(home, ".gemini", "antigravity-ide"),
-        "vscdb_ide": os.path.join(ide_user_dir, "globalStorage", "state.vscdb"),
-        "vscdb_ide_prof": glob.glob(
-            os.path.join(ide_user_dir, "profiles", "*", "globalStorage", "state.vscdb")
-        ),
+        "vscdbs": vscdb_candidates,
     }
+
+
+def parse_iso_datetime(raw_time, target_tz):
+    """
+    Parse ISO-8601 timestamps safely across Python 3.8+ (including 7-digit fractional seconds
+    like '2026-10-30 05:18:40.1250769+00:00' which breaks Python <= 3.10 fromisoformat).
+    """
+    t_str = str(raw_time).strip().replace("Z", "+00:00")
+    # Truncate fractional seconds longer than 6 digits to microseconds
+    t_str = re.sub(r"(\.\d{6})\d+", r"\1", t_str)
+    dt = datetime.fromisoformat(t_str)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=target_tz)
+    return dt.astimezone(target_tz)
 
 
 def read_varint(buf, pos):
@@ -174,15 +194,16 @@ def main():
         info = db_sessions.get(cid)
         if info:
             try:
-                t_str = info["time"].replace("Z", "+00:00")
-                dt = datetime.fromisoformat(t_str).astimezone(local_tz)
+                dt = parse_iso_datetime(info["time"], local_tz)
                 if dt < cutoff_time:
                     delete_cids.add(cid)
                 else:
                     keep_cids.add(cid)
             except Exception:
-                delete_cids.add(cid)
+                # Fail-safe: keep session if timestamp format cannot be parsed
+                keep_cids.add(cid)
         else:
+            # Orphan physical file without any summary record
             delete_cids.add(cid)
 
     print("=== Antigravity Session Cleanup Report ===")
@@ -260,44 +281,39 @@ def main():
         except Exception as err:
             print(f"[Warn] Proto snapshot update skipped: {err}")
 
-    # 3. Clean SQLite summary index
+    # 3. Clean SQLite summary index (each table handled independently for schema compatibility)
     if os.path.exists(summary_db):
         if not args.no_backup:
             backup_file(summary_db)
         try:
             conn = sqlite3.connect(summary_db)
             cur = conn.cursor()
-            if keep_cids:
-                placeholders = ",".join("?" for _ in keep_cids)
-                cur.execute(
-                    f"DELETE FROM conversation_summaries WHERE conversation_id NOT IN ({placeholders})",
-                    list(keep_cids),
-                )
-                cur.execute(
-                    f"DELETE FROM conversations_fts WHERE conversation_id NOT IN ({placeholders})",
-                    list(keep_cids),
-                )
-            else:
-                cur.execute("DELETE FROM conversation_summaries")
-                cur.execute("DELETE FROM conversations_fts")
+            for table in ["conversation_summaries", "conversations_fts", "conversation_parents"]:
+                try:
+                    if keep_cids:
+                        placeholders = ",".join("?" for _ in keep_cids)
+                        cur.execute(
+                            f"DELETE FROM {table} WHERE conversation_id NOT IN ({placeholders})",
+                            list(keep_cids),
+                        )
+                    else:
+                        cur.execute(f"DELETE FROM {table}")
+                except Exception:
+                    pass
             conn.commit()
             cur.execute("VACUUM")
             conn.close()
         except Exception as err:
             print(f"[Warn] SQLite summary DB update note: {err}")
 
-    # 4. Clear IDE frontend offline cache (state.vscdb)
-    all_vscdbs = [paths["vscdb_ide"]] + paths["vscdb_ide_prof"]
-    for vdb in all_vscdbs:
+    # 4. Clear IDE/VS Code frontend trajectory summary cache (preserve sidebar workspaces)
+    for vdb in paths["vscdbs"]:
         if os.path.exists(vdb):
             try:
                 conn = sqlite3.connect(vdb)
                 cur = conn.cursor()
                 cur.execute(
-                    "DELETE FROM ItemTable WHERE key IN ("
-                    "'antigravityUnifiedStateSync.trajectorySummaries', "
-                    "'antigravityUnifiedStateSync.sidebarWorkspaces', "
-                    "'n2ns.antigravity-panel')"
+                    "DELETE FROM ItemTable WHERE key = 'antigravityUnifiedStateSync.trajectorySummaries'"
                 )
                 conn.commit()
                 cur.execute("VACUUM")
