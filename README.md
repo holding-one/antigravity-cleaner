@@ -11,14 +11,16 @@
 
 长期使用 Antigravity 后，本地通常会遇到三个典型问题：
 1. **磁盘膨胀**：`~/.gemini/antigravity/brain/` 目录会累积大量任务日志、截图和中间产物，动辄占用数 GB 空间。
-2. **删了又复活（幽灵会话）**：只删磁盘里的 `.db` 文件是不够的，后台守护进程退出时会将内存中的摘要回写，且二进制快照 `agyhub_summaries_proto.pb` 与前端缓存 `state.vscdb` 仍保留旧记录，导致重启后历史列表重新出现且点进去打不开。
+2. **删了又复活（幽灵会话）**：直接删磁盘里的 `.db` 文件容易遗漏旧版 `.pb` 会话，且运行中的后台服务会从内存缓存、快照 `agyhub_summaries_proto.pb` 与前端缓存 `state.vscdb` 重建列表，导致重启后旧会话重新出现。
 3. **双目录残留**：VS Code 插件版、桌面端与独立 Antigravity IDE 可能分别写入 `~/.gemini/antigravity` 与 `~/.gemini/antigravity-ide`。
 
-本工具通过**三层同步清理机制**一次性根治：
-- **物理层**：同步清理 `antigravity` 与 `antigravity-ide` 下的 `conversations/*.db*`、`brain/<uuid>`、`annotations/`。
-- **快照层**：按 Protobuf 编码结构解析并重写 `agyhub_summaries_proto.pb`，只保留目标会话，阻断重启复活。
-- **索引与视图层**：清理 `conversation_summaries.db`（含全文索引并执行 `VACUUM` 压缩体积），同步清空 `state.vscdb` 中的侧边栏离线缓存。
-- **安全保障**：默认支持 `--dry-run` 演练预览，且修改索引库和快照前会自动生成 `.bak` 备份文件。
+本工具采用**双模式自动降级机制**一次性根治：
+- **在线 API 模式（优先）**：在 Antigravity Agent 环境内自动检测 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`，直接调用官方 `ConversationService`（`ListConversations` / `DeleteConversation`）同步清理所有历史会话（含已归档），避免与内存缓存冲突，并自动保护当前会话 `ANTIGRAVITY_CONVERSATION_ID`；随后顺手补清双目录下的孤立文件。
+- **离线磁盘模式（兜底）**：在普通外部终端或关闭客户端后运行（或传入 `--offline`），自动回退到三层磁盘清理：
+  - **物理层**：同步清理 `antigravity` 与 `antigravity-ide` 下的 `conversations/*.db*`、`conversations/*.pb*`、`brain/<uuid>`、`annotations/`。
+  - **快照层**：按 Protobuf 编码结构解析并重写两个目录下的 `agyhub_summaries_proto.pb`，只保留目标会话，阻断重启复活。
+  - **索引与视图层**：清理 `conversation_summaries.db`（含全文索引并执行 `VACUUM` 压缩体积），同步清空 `state.vscdb` 中的侧边栏离线缓存。
+- **安全保障**：默认支持 `--dry-run` 演练预览，且离线修改索引库和快照前会自动生成 `.bak` 备份文件。
 
 ---
 
@@ -45,9 +47,12 @@ python scripts/clean_sessions.py --days 3 --keep-ids <conversation-id-1> <conver
 
 # 5. 清空全部历史会话
 python scripts/clean_sessions.py --all
+
+# 6. 强制跳过 API，直接执行离线磁盘清理
+python scripts/clean_sessions.py --offline --all
 ```
 
-> **提示**：建议批量彻底清空前先关闭 Antigravity Desktop / IDE，避免后台进程在退出瞬间将内存旧列表刷回磁盘。执行完成后，若界面侧边栏未立即刷新，按 `Ctrl + Shift + P` 执行 `Developer: Reload Window` 即可。
+> **提示**：在 Antigravity 对话内运行时会自动走官方 `ConversationService` 接口，无需关闭客户端；如果在外部终端以离线模式批量彻底清空，建议先关闭 Antigravity Desktop / IDE，或在完成后按 `Ctrl + Shift + P` 执行 `Developer: Reload Window`。
 
 ---
 
@@ -77,11 +82,12 @@ git clone https://github.com/holding-one/antigravity-cleaner.git ~/.gemini/confi
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--dry-run` | `False` | 演练模式，仅输出将保留和删除的会话数量，不改动任何文件 |
+| `--dry-run` | `False` | 演练模式，仅输出将保留和删除的会话数量，不改动任何会话或文件 |
 | `--days N` | `0` | 保留最近 `N` 天的会话（`0` 表示仅保留今天） |
-| `--all` | `False` | 清空所有历史会话（`--keep-ids` 指定的除外） |
+| `--all` | `False` | 清空所有历史会话（自动保护当前会话及 `--keep-ids` 指定的会话） |
 | `--keep-ids ...` | `[]` | 显式保护指定会话 UUID 不被删除 |
-| `--no-backup` | `False` | 跳过 `.bak` 备份（默认会自动备份索引数据库和 `.pb` 快照） |
+| `--no-backup` | `False` | 跳过 `.bak` 备份（默认在修改索引数据库和 `.pb` 快照前自动备份） |
+| `--offline` | `False` | 强制跳过 `ConversationService` API，直接走离线磁盘清理 |
 
 ---
 
@@ -94,7 +100,7 @@ antigravity-cleaner/
 ├── README_EN.md              # 英文说明文档
 ├── LICENSE                   # MIT 开源协议
 └── scripts/
-    └── clean_sessions.py     # 跨平台三层清理核心脚本（零外部依赖）
+    └── clean_sessions.py     # 跨平台双模式清理核心脚本（零外部依赖）
 ```
 
 ## License

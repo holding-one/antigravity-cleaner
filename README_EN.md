@@ -10,13 +10,15 @@ A zero-dependency Python 3 utility and **Antigravity Skill** for deeply cleaning
 
 Heavy Antigravity users commonly run into three issues:
 1. **Disk Bloat**: `~/.gemini/antigravity/brain/` accumulates gigabytes of logs, screenshots, and intermediate artifacts over time.
-2. **Ghost Sessions Reappearing**: Simply deleting `.db` files leaves behind entries in `agyhub_summaries_proto.pb` and the IDE frontend cache (`state.vscdb`), causing deleted chats to reappear on restart and fail to open.
+2. **Ghost Sessions Reappearing**: Simply deleting `.db` files misses legacy `.pb` sessions and conflicts with the running language server's in-memory cache, `agyhub_summaries_proto.pb`, and IDE frontend cache (`state.vscdb`), causing deleted chats to reappear on restart.
 3. **Split Storage Directories**: Both `~/.gemini/antigravity` and `~/.gemini/antigravity-ide` can hold orphaned session files.
 
-`antigravity-cleaner` cleans all three layers in one pass:
-- **Physical Layer**: Deletes `conversations/<id>.db*`, `brain/<id>/`, and `annotations/<id>*` across both storage roots.
-- **Snapshot Layer**: Parses and rewrites `agyhub_summaries_proto.pb` so only kept session IDs remain.
-- **Index & UI Layer**: Purges `conversation_summaries.db` (with `VACUUM`) and clears stale sidebar caches in `state.vscdb`.
+`antigravity-cleaner` uses a **dual-mode cleanup architecture**:
+- **Online API Mode (Preferred)**: Automatically detects `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` inside Antigravity agent sessions, lists all conversations (including archived) via `ConversationService/ListConversations`, deletes them cleanly via `ConversationService/DeleteConversation` (automatically protecting `ANTIGRAVITY_CONVERSATION_ID`), and sweeps any leftover orphaned files across both storage roots.
+- **Offline Disk Mode (Fallback)**: When run from an external terminal or with `--offline`, falls back to three-layer disk cleanup:
+  - **Physical Layer**: Deletes `conversations/<id>.db*`, `conversations/<id>.pb*`, `brain/<id>/`, and `annotations/<id>*` across both `~/.gemini/antigravity` and `~/.gemini/antigravity-ide`.
+  - **Snapshot Layer**: Parses and rewrites `agyhub_summaries_proto.pb` in both directories so only kept session IDs remain.
+  - **Index & UI Layer**: Purges `conversation_summaries.db` (with `VACUUM`) and clears stale sidebar caches in `state.vscdb`.
 - **Safe by Default**: Supports `--dry-run` preview and automatically creates `.bak` backups before modifying metadata files.
 
 ---
@@ -44,9 +46,12 @@ python scripts/clean_sessions.py --days 3 --keep-ids <uuid-1> <uuid-2>
 
 # 5. Clear all historical sessions
 python scripts/clean_sessions.py --all
+
+# 6. Force offline disk cleanup instead of ConversationService
+python scripts/clean_sessions.py --offline --all
 ```
 
-> **Tip**: Close Antigravity Desktop / IDE before a full wipe so background hub processes do not flush in-memory caches back to disk on exit. If the sidebar still shows stale items, run `Developer: Reload Window` (`Ctrl+Shift+P`).
+> **Tip**: Inside an Antigravity conversation, online API mode runs safely without closing the app. When running offline mode from an external terminal, close Antigravity Desktop / IDE first (or run `Developer: Reload Window` via `Ctrl+Shift+P` afterwards).
 
 ---
 
@@ -74,11 +79,12 @@ Then start a new conversation and simply ask:
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--dry-run` | `False` | Preview sessions to keep/delete without changing any files |
+| `--dry-run` | `False` | Preview sessions to keep/delete without changing any sessions or files |
 | `--days N` | `0` | Keep sessions from the last `N` days (`0` = today only) |
-| `--all` | `False` | Delete all historical sessions except `--keep-ids` |
+| `--all` | `False` | Delete all historical sessions except protected IDs |
 | `--keep-ids ...` | `[]` | Explicitly protect one or more conversation UUIDs |
 | `--no-backup` | `False` | Skip `.bak` backups before modifying metadata files |
+| `--offline` | `False` | Skip `ConversationService` API and run offline disk cleanup directly |
 
 ## License
 
